@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from project_query import QueryMixin, QueryFailure
 
-class BrowserService:
+class BrowserService(QueryMixin):
     def __init__(self):
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.playwright = self.context = self.page = None
@@ -52,6 +53,7 @@ class BrowserService:
                 self.close()
                 return {'status': 'closed'}
             self.ensure_browser()
+            self.install_capture()
             if action == 'check':
                 return self.session_status()
             if action == 'login':
@@ -60,36 +62,15 @@ class BrowserService:
                     self.page.goto('https://vip.ccpc360.com/#/dashboard', timeout=45000)
                 self.page.bring_to_front()
                 return {'status': 'waiting_for_user', 'message': '请在专用 Chrome 中完成登录；完成后调用 check_login。此操作不会搜索项目。'}
-            if action == 'search':
-                keyword, limit = args
-                state = self.session_status()
-                if state['status'] != 'authenticated':
-                    return state
-                self.page.goto('https://vip.ccpc360.com/#/projectQuery/searchItems', timeout=45000)
-                field = self.page.get_by_placeholder("支持输入多个关键词，以'，'隔开").first
-                field.wait_for(timeout=45000)
-                field.fill(keyword)
-                def matches(response):
-                    from urllib.parse import urlsplit
-                    parsed = urlsplit(response.url)
-                    return parsed.hostname == 'java.ccpc360.com' and parsed.path in (
-                        '/business-center-app-zxw-member/project-accurate/project-info-page',
-                        '/business-center-app-zxw-member/fb/project/info-search/page-new')
-                with self.page.expect_response(matches, timeout=60000) as pending:
-                    self.page.get_by_role('button', name='搜 索').click()
-                response = pending.value
-                payload = response.json()
-                if response.status in (401, 403) or payload.get('code') == 401:
-                    return {'status': 'needs_login', 'message': '查询认证失效，请重新手动登录。'}
-                if payload.get('success') is not True and payload.get('code') not in (0, 200):
-                    return {'status': 'query_rejected', 'message': '网站拒绝查询，请检查账号权限或页面中的验证提示。'}
-                data = payload.get('data')
-                if not isinstance(data, dict) or not isinstance(data.get('list'), list):
-                    return {'status': 'unexpected_response', 'message': '网站响应结构变化，未返回项目列表。'}
-                return {'status': 'ok', 'keyword': keyword, 'page': 1,
-                        'total': data.get('total'), 'returned': min(limit, len(data['list'])),
-                        'projects': data['list'][:limit], 'scope': '仅搜索首页，未遍历分页或读取详情'}
+            if action in ('filters','details','search'):
+                state=self.session_status()
+                if state['status']!='authenticated':return state
+                if action=='filters':return {'status':'ok','kind':args[0],'options':self.options(*args)}
+                if action=='details':return self.detail_native(*args)
+                return self.search_native(args[0])
             return {'status': 'invalid_action'}
+        except QueryFailure as exc:
+            return exc.result
         except Exception as exc:
             # Browser errors can contain request URLs or headers; do not return raw exceptions.
             return {'status': 'error', 'error_type': type(exc).__name__,
@@ -127,13 +108,49 @@ async def open_login() -> dict[str, Any]:
     return await service.call('login')
 
 @mcp.tool()
-async def search_projects(keyword: str, limit: int = 20) -> dict[str, Any]:
-    """仅根据用户当前明确的关键词搜索中项网项目。失效时返回需登录，不自动登录；仅查询首页。"""
-    if not keyword.strip():
-        return {'status': 'invalid_argument', 'message': 'keyword 必须为用户本次明确的非空查询词。'}
-    if not 1 <= limit <= 50:
-        return {'status': 'invalid_argument', 'message': 'limit 必须在 1 到 50 之间。'}
-    return await service.call('search', keyword.strip(), limit)
+async def search_projects(keyword: str = '', limit: int = 100, regions: list[str] | None = None,
+    industries: list[str] | None = None, stages: list[str] | None = None,
+    investment_bands: list[str] | None = None, topics: list[str] | None = None,
+    key_projects: list[str] | None = None, start_date: str = '', end_date: str = '',
+    start_page: int = 1, max_pages: int = 5, start_offset: int = 0, title_include: list[str] | None = None,
+    title_exclude: list[str] | None = None, exclude_reference: bool = False) -> dict[str, Any]:
+    """按本次地区、行业等网站原生条件自动翻页，返回精简候选。先语义筛选，再调用 get_project_details，不自动抓详情。"""
+    if not (keyword.strip() or regions or industries):
+        return {'status':'invalid_argument','message':'至少提供本次关键词、地区或行业之一。'}
+    if not 1<=limit<=500 or not 1<=start_page<=10000 or not 1<=max_pages<=20 or not 0<=start_offset<50:
+        return {'status':'invalid_argument','message':'limit 1–500，start_page 1–10000，max_pages 1–20。'}
+    from datetime import date
+    try:
+        for d in (start_date,end_date):
+            if d:date.fromisoformat(d)
+        if start_date and end_date and start_date>end_date:raise ValueError()
+    except ValueError:return {'status':'invalid_argument','message':'日期应为 YYYY-MM-DD，开始日期不得晚于结束日期。'}
+    spec=dict(keyword=keyword.strip(),limit=limit,regions=regions or [],industries=industries or [],
+              stages=stages or [],investment_bands=investment_bands or [],topics=topics or [],
+              key_projects=key_projects or [],start_date=start_date,end_date=end_date,
+              start_page=start_page,max_pages=max_pages,start_offset=start_offset,title_include=title_include or [],
+              title_exclude=title_exclude or [],exclude_reference=exclude_reference)
+    return await service.call('search',spec)
+
+@mcp.tool()
+async def get_filter_options(kind: str, query: str = '', limit: int = 100) -> dict[str, Any]:
+    """查询网站原生筛选名称/代码/路径。kind: region, industry, stage, investment, topic, key_project。"""
+    if kind not in ('region','industry','stage','investment','topic','key_project'):
+        return {'status':'invalid_argument','message':'筛选类别无效。'}
+    if not 1<=limit<=300:return {'status':'invalid_argument','message':'limit 应为 1–300。'}
+    result=await service.call('filters',kind,query)
+    if result['status']=='ok':
+        result['total']=len(result['options']);result['options']=result['options'][:limit]
+        result['truncated']=result['total']>limit
+    return result
+
+@mcp.tool()
+async def get_project_details(project_ids: list[str], reveal_contacts: bool = False,
+                              max_contact_views: int = 5) -> dict[str, Any]:
+    """仅抓取本次搜索后选中 ID 的详情与联系人。reveal_contacts 才正常点击查看电话，可能消耗账号查看次数；不接受付费/确认弹窗。"""
+    if not project_ids or len(project_ids)>10 or not 0<=max_contact_views<=20:
+        return {'status':'invalid_argument','message':'每批 1–10 个项目，电话查看上限 0–20。'}
+    return await service.call('details',list(dict.fromkeys(project_ids)),reveal_contacts,max_contact_views)
 
 if __name__ == '__main__':
     mcp.run(transport='stdio')
