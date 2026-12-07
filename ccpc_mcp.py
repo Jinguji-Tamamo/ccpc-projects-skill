@@ -1,6 +1,7 @@
 """Local stdio MCP server. Authentication material never leaves the browser profile."""
 import asyncio
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,14 +36,30 @@ class BrowserService(QueryMixin):
             viewport={'width': 1440, 'height': 1000})
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
 
-    def session_status(self):
+    def session_status(self, force=False):
         from playwright.sync_api import TimeoutError
-        self.page.goto('https://vip.ccpc360.com/#/dashboard', wait_until='domcontentloaded', timeout=45000)
+        self.check_cooldown()
+        if self.page.locator('input[type="password"]').first.is_visible():
+            self._auth_until = 0
+            return {'status': 'needs_login', 'operation': 'check_login', 'message': '请在专用 Chrome 中手动登录。'}
+        if not force and time.monotonic() < getattr(self, '_auth_until', 0):
+            return {'status': 'authenticated'}
+        self._auth_until = 0
+        self.pace_request()
+        response = self.page.goto('https://vip.ccpc360.com/#/dashboard', wait_until='domcontentloaded', timeout=45000)
+        if response:
+            error = self.access_error(response.status, None, response.headers, 'check_login')
+            if error:
+                raise error
         try:
             self.page.get_by_text('数据更新至', exact=False).first.wait_for(timeout=15000)
+            self._auth_until = time.monotonic() + 120
             return {'status': 'authenticated'}
         except TimeoutError:
             # A visible password input confirms a login screen. A slow/changed page does not.
+            issue = self.notice_error(self.page, 'check_login')
+            if issue:
+                raise issue
             if self.page.locator('input[type="password"]').first.is_visible():
                 return {'status': 'needs_login', 'message': '请调用 open_login，由用户在专用 Chrome 中手动登录。'}
             return {'status': 'unknown', 'message': '未能确认登录状态，请检查网络或打开登录窗口查看页面。'}
@@ -55,14 +72,31 @@ class BrowserService(QueryMixin):
             self.ensure_browser()
             self.install_capture()
             if action == 'check':
-                return self.session_status()
+                verification = self._verification_page
+                if verification is not None and not verification.is_closed():
+                    issue = self.notice_error(verification, 'project_detail')
+                    if issue:
+                        return issue.result
+                state = self.session_status(force=True)
+                if verification is not None and state['status'] in ('authenticated', 'needs_login'):
+                    if not verification.is_closed():
+                        verification.close()
+                    self._verification_page = None
+                return state
             if action == 'login':
                 # Do not reload a login page while the user may be typing.
+                verification = self._verification_page
+                if verification is not None and not verification.is_closed():
+                    verification.bring_to_front()
+                    return {'status': 'waiting_for_user', 'message': '请在当前详情页处理网站验证，完成后调用 check_login。'}
                 if 'ccpc360.com' not in self.page.url:
                     self.page.goto('https://vip.ccpc360.com/#/dashboard', timeout=45000)
                 self.page.bring_to_front()
                 return {'status': 'waiting_for_user', 'message': '请在专用 Chrome 中完成登录；完成后调用 check_login。此操作不会搜索项目。'}
             if action in ('filters','details','search'):
+                if self._verification_page is not None:
+                    return {'status': 'verification_required', 'operation': 'project_detail',
+                            'message': '上次详情查询需要人工验证，请调用 open_login 查看，处理后调用 check_login。'}
                 state=self.session_status()
                 if state['status']!='authenticated':return state
                 if action=='filters':return {'status':'ok','kind':args[0],'options':self.options(*args)}
@@ -72,6 +106,13 @@ class BrowserService(QueryMixin):
         except QueryFailure as exc:
             return exc.result
         except Exception as exc:
+            if action == 'filters' and self.page is not None and not self.page.is_closed():
+                try:
+                    issue = self.notice_error(self.page, 'filter_options')
+                    if issue:
+                        return issue.result
+                except Exception:
+                    pass
             # Browser errors can contain request URLs or headers; do not return raw exceptions.
             return {'status': 'error', 'error_type': type(exc).__name__,
                     'message': '操作未完成，请检查网络、Chrome 安装及专用配置是否被其他进程占用。'}
