@@ -1,9 +1,11 @@
 """Native filters, bounded pagination and selected detail retrieval for CCPC."""
 import copy
 import json
+import math
 import re
 import time
-from datetime import date
+from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlencode, urlsplit
 
 API = 'https://java.ccpc360.com/business-center-app-zxw-member/'
@@ -12,8 +14,29 @@ FIELDS = ('id','title','provinceText','cityText','address','investmentAmount',
           'progressStageText','industryType','domainType','ownerEnterpriseName','publishDate','projectType')
 
 class QueryFailure(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, **diagnostics):
         self.result = {'status':status,'message':message}
+        self.result.update(diagnostics)
+        super().__init__(message)
+
+
+ACCESS_ERRORS = {
+    401: ('needs_login', '登录凭据已失效，请手动检查登录状态。'),
+    403: ('access_denied', '网站拒绝访问此项内容，请核对账号权限。'),
+    608: ('verification_required', '网站要求验证，请在专用 Chrome 中处理。'),
+    429: ('rate_limited', '网站要求降低请求频率，请稍后继续。'),
+}
+
+
+def retry_delay(value):
+    """Honor both Retry-After formats; use a one-minute local pause if absent."""
+    try:
+        if value and value.strip().isascii() and value.strip().isdigit():
+            return max(1, int(value))
+        until = parsedate_to_datetime(value)
+        return max(1, math.ceil((until - datetime.now(timezone.utc)).total_seconds()))
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        return 60
 
 def flatten(nodes, path=(), kind='region'):
     result=[]
@@ -47,9 +70,56 @@ def phone_values(text):
     return list(dict.fromkeys(re.findall(r'(?<!\d)(?:1[3-9]\d{9}|0\d{2,3}[- ]?\d{7,8})(?!\d)',text)))
 
 class QueryMixin:
+    def check_cooldown(self):
+        remaining = math.ceil(getattr(self, '_retry_at', 0) - time.monotonic())
+        if remaining > 0:
+            raise QueryFailure('rate_limited', '请求仍在冷却期，请稍后继续。',
+                               operation='cooldown', retry_after_seconds=remaining)
+
+    def pace_request(self):
+        self.check_cooldown()
+        delay = getattr(self, '_next_request_at', 0) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        self._next_request_at = time.monotonic() + 2
+
+    def access_error(self, http_status, payload, headers, operation):
+        code = str(payload.get('code', '')) if isinstance(payload, dict) else ''
+        business_code = int(code) if code in ('401', '403', '429', '608') else None
+        signal = http_status if http_status in ACCESS_ERRORS else business_code
+        if signal is None:
+            return None
+        status, message = ACCESS_ERRORS[signal]
+        diagnostic = {'operation': operation, 'http_status': http_status}
+        if business_code is not None:
+            diagnostic['site_code'] = business_code
+        if status == 'rate_limited':
+            seconds = retry_delay(headers.get('retry-after'))
+            self._retry_at = max(getattr(self, '_retry_at', 0), time.monotonic() + seconds)
+            diagnostic['retry_after_seconds'] = seconds
+        if status in ('needs_login', 'verification_required'):
+            self._auth_until = 0
+        return QueryFailure(status, message, **diagnostic)
+
+    def notice_error(self, page, operation):
+        # Match explicit site notices only, never a keyword in project content.
+        notices = page.locator('.el-message:visible, .el-message-box:visible, [role="alert"]:visible')
+        for notice in notices.all_inner_texts():
+            if any(term in notice for term in ('操作过于频繁', '请求过于频繁', '访问过于频繁', '操作频繁，请', '请求频繁，请')):
+                self._retry_at = max(getattr(self, '_retry_at', 0), time.monotonic() + 60)
+                return QueryFailure('rate_limited', '网站提示操作频繁，已暂停查询。', operation=operation,
+                                    source='website_notice', retry_after_seconds=60)
+            if any(term in notice for term in ('请完成安全验证', '请先完成验证')):
+                self._auth_until = 0
+                return QueryFailure('verification_required', '请在专用 Chrome 中完成网站验证。',
+                                    operation=operation, source='website_notice')
+        return None
+
     def install_capture(self):
         if getattr(self,'_capture_context',None) is self.context: return
         self._capture_context=self.context
+        self._auth_until = 0
+        self._verification_page = None
         self._headers={}
         self._options={}
         self._candidates={}
@@ -67,13 +137,20 @@ class QueryMixin:
         except Exception:raise QueryFailure('request_failed','请求未完成或响应无法解析，请检查网络后从返回游标继续。') from None
 
     def _api_unchecked(self, path, data=None, method='POST'):
+        operation = 'search_page' if path.startswith(LIST + '?') else 'filter_options'
+        self.pace_request()
         response=self.context.request.fetch(API+path,method=method,headers=self._headers,
                                              data=data if method!='GET' else None,timeout=45000)
-        if response.status in (401,403):
-            raise QueryFailure('needs_login','认证失效或权限不足，请检查登录状态。')
-        payload=response.json()
-        if payload.get('code') in (401,608):
-            raise QueryFailure('needs_login' if payload.get('code')==401 else 'verification_required','请在网站完成登录或验证后重试。')
+        try:
+            error = self.access_error(response.status, None, response.headers, operation)
+            if error:
+                raise error
+            payload = response.json()
+            error = self.access_error(response.status, payload, response.headers, operation)
+            if error:
+                raise error
+        finally:
+            response.dispose()
         if payload.get('success') is not True and payload.get('code') not in (0,200):
             raise QueryFailure('query_rejected','网站拒绝此请求，请检查账号权限或验证提示。')
         return payload.get('data')
@@ -84,6 +161,7 @@ class QueryMixin:
                 path='api/area/tree' if kind=='region' else 'api/public/industry-tree'
                 self._options[kind]=flatten(self.api(path,{}),kind=kind)
             else:
+                self.pace_request()
                 self.page.goto('https://vip.ccpc360.com/#/projectQuery/searchItems',timeout=45000)
                 self.page.get_by_placeholder("支持输入多个关键词，以'，'隔开").first.wait_for(timeout=30000)
                 self.page.wait_for_function('''() => {
@@ -131,12 +209,12 @@ class QueryMixin:
         accepted=[]; seen=set(); signatures=set(); pages=[]; excluded=[]; total=None
         stop='max_pages'; partial_error=None; resume_page=spec['start_page'];resume_offset=0
         for page in range(spec['start_page'],spec['start_page']+spec['max_pages']):
-            if pages: time.sleep(0.5)
             try:
                 data=self.api(LIST+'?'+urlencode({'pageNo':page,'pageSize':50}),body)
                 if not isinstance(data,dict) or not isinstance(data.get('list'),list):
                     raise QueryFailure('unexpected_response','网站列表结构已变化。')
             except QueryFailure as exc:
+                exc.result.update(operation='search_page', page=page)
                 if not pages: raise
                 partial_error=exc.result;stop='request_failed';break
             batch=data['list'];total=data.get('total',total)
@@ -175,26 +253,52 @@ class QueryMixin:
         missing=[x for x in ids if x not in self._candidates]
         if missing: return {'status':'unknown_candidates','project_ids':missing,'message':'请先搜索，将候选 ID 缓存在本次服务中。'}
         results=[];budget=max_contact_views
-        for identity in ids:
+        batch_error = None
+        pending = []
+        for index, identity in enumerate(ids):
             row=self._candidates[identity]
             if row.get('projectType') != 0:
                 results.append({'id': identity, 'title': row.get('title'),
                                 'status': 'detail_unavailable',
                                 'message': '当前工具仅读取拟在建项目详情；此候选仅提供列表信息。'})
                 continue
+            self.pace_request()
             detail=self.context.new_page();captured=[]
+            blocked = None
+            operation = 'project_detail'
             def response(r):
-                if urlsplit(r.url).hostname=='java.ccpc360.com' and '/project-accurate/details?' in r.url:
-                    try: captured.append((r.url,r.json()))
-                    except Exception: pass
+                nonlocal blocked
+                if blocked or urlsplit(r.url).hostname != 'java.ccpc360.com':
+                    return
+                is_detail = '/project-accurate/details?' in r.url
+                is_contact = 'getProjectEnterpriseLibraryAndcontactsAndProduct' in r.url
+                if not (is_detail or is_contact or (operation == 'contact_view' and r.request.resource_type in ('xhr', 'fetch'))):
+                    return
+                label = 'contact_view' if is_contact or operation == 'contact_view' else 'project_detail'
+                blocked = self.access_error(r.status, None, r.headers, label)
+                if blocked:
+                    return
+                try:
+                    payload = r.json()
+                except Exception:
+                    return
+                blocked = self.access_error(r.status, payload, r.headers, label)
+                if is_detail and isinstance(payload, dict):
+                    captured.append((r.url, payload))
             detail.on('response',response)
             try:
                 payload={'id':identity,'isTargetBusiness':0,'keyword':''}
                 url='https://vip.ccpc360.com/#/track/company-project-info/'+quote(json.dumps(payload,separators=(',',':')),safe='')
-                detail.goto(url,wait_until='domcontentloaded',timeout=45000)
+                navigation = detail.goto(url,wait_until='domcontentloaded',timeout=45000)
+                if navigation and not blocked:
+                    blocked = self.access_error(navigation.status, None, navigation.headers, operation)
+                if blocked:
+                    raise blocked
                 detail.get_by_text(row['title'],exact=False).first.wait_for(timeout=30000)
                 detail.wait_for_function("() => document.body.innerText.includes('项目详情') && (document.body.innerText.includes('项目联系人') || document.body.innerText.includes('建设内容'))",timeout=30000)
                 detail.wait_for_timeout(1200)
+                if blocked:
+                    raise blocked
                 content=detail.locator('.app-main').inner_text() if detail.locator('.app-main').count() else detail.locator('body').inner_text()
                 contacts=[];contact_state='not_listed';view_count=0
                 names=detail.locator('.fullName')
@@ -206,8 +310,16 @@ class QueryMixin:
                         if reveal_contacts and budget>0:
                             buttons=card.get_by_role('button',name='点击查看',exact=True)
                             if buttons.count():
+                                issue = blocked or self.notice_error(detail, operation)
+                                if issue:
+                                    raise issue
+                                self.pace_request()
+                                operation = 'contact_view'
                                 buttons.first.click(timeout=10000);budget-=1;view_count+=1
                                 detail.wait_for_timeout(700)
+                                issue = blocked or self.notice_error(detail, operation)
+                                if issue:
+                                    raise issue
                                 dialog=detail.locator('.el-message-box:visible')
                                 if dialog.count():
                                     contact_state='confirmation_required';break
@@ -215,6 +327,8 @@ class QueryMixin:
                         phones=phone_values(text)
                         contacts.append({'name':name.inner_text().strip(),'phones':phones,
                                          'status':'visible' if phones else 'masked_or_unavailable','text':text})
+                    except QueryFailure:
+                        raise
                     except Exception:
                         contacts.append({'status':'read_failed','phones':[]})
                 if contacts and contact_state!='confirmation_required': contact_state='visible' if any(c['phones'] for c in contacts) else 'masked_or_unavailable'
@@ -228,12 +342,36 @@ class QueryMixin:
                     basic=raw_detail.get('temporaryLibrary') or {}
                     fact['basic']={k:basic.get(k) for k in ('originalTitle','projectCode','investmentAmount','publishDate','address',
                         'estimatedConstructionDate','estimatedClosingDate','projectNature','fundsPlace')}
+                issue = blocked or self.notice_error(detail, operation)
+                if issue:
+                    raise issue
                 results.append({'id':identity,'title':row['title'],'status':'ok','source_url':url,
                                 'facts':fact,'page_text':content[:50000],'text_truncated':len(content)>50000,
                                 'contacts':contacts,'contact_status':contact_state,'contact_views':view_count,
                                 'warning':'页面 AI 工艺/采购预测及参考设备不是已确认事实。'})
             except Exception as exc:
+                failure = blocked or (exc if isinstance(exc, QueryFailure) else None)
+                if failure is None and not detail.is_closed():
+                    try:
+                        failure = self.notice_error(detail, operation)
+                        login_visible = detail.locator('input[type="password"]').first.is_visible()
+                    except Exception:
+                        login_visible = False
+                    if login_visible and failure is None:
+                        self._auth_until = 0
+                        failure = QueryFailure('needs_login', '详情页要求登录。', operation=operation)
+                if failure:
+                    batch_error = failure.result
+                    if batch_error['status'] == 'verification_required':
+                        self._verification_page = detail
+                    results.append({'id': identity, **batch_error})
+                    pending = ids[index + 1:]
+                    break
                 results.append({'id':identity,'status':'detail_failed','error_type':type(exc).__name__})
-            finally:detail.close()
+            finally:
+                detail.remove_listener('response', response)
+                if getattr(self, '_verification_page', None) is not detail:
+                    detail.close()
         ok=sum(r['status']=='ok' for r in results)
-        return {'status':'ok' if ok==len(results) else 'partial','projects':results,'contact_views_used':max_contact_views-budget}
+        return {'status':'ok' if ok==len(results) else 'partial','projects':results,
+                'error': batch_error, 'remaining_ids': pending, 'contact_views_used':max_contact_views-budget}
