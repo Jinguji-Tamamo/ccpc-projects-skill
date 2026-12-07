@@ -13,15 +13,19 @@ async def main():
         async with ClientSession(read, write) as client:
             await client.initialize()
             tools = (await client.list_tools()).tools
-            assert {t.name for t in tools} == {'check_login', 'open_login', 'search_projects'}
+            assert {t.name for t in tools} == {'check_login', 'open_login', 'search_projects','get_filter_options','get_project_details'}
             schema = next(t for t in tools if t.name == 'search_projects').inputSchema
-            assert 'keyword' in schema['required']
+            assert 'regions' in schema['properties'] and 'start_offset' in schema['properties']
             empty = await client.call_tool('search_projects', {'keyword': ' '})
             assert empty.structuredContent['status'] == 'invalid_argument'
             invalid = await client.call_tool('search_projects', {'keyword': 'test', 'limit': 0})
             assert invalid.structuredContent['status'] == 'invalid_argument'
             missing = await client.call_tool('search_projects', {})
-            assert missing.isError
+            assert missing.structuredContent['status']=='invalid_argument'
+            unknown=await client.call_tool('get_filter_options', {'kind':'not-a-filter'})
+            assert unknown.structuredContent['status']=='invalid_argument'
+            detail=await client.call_tool('get_project_details', {'project_ids':[]})
+            assert detail.structuredContent['status']=='invalid_argument'
     print('PASS: stdio initialization, tool discovery, argument validation; no browser or search')
 
 if __name__ == '__main__':
