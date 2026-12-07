@@ -60,7 +60,7 @@ macOS / Linux 安装依赖：
 
 客户端会启动并管理服务，无需预先运行程序。手动运行 `python ccpc_mcp.py` 时，终端等待 MCP 协议输入而没有业务输出属于正常现象。不要向标准输出添加普通日志，以免破坏通信。
 
-连接成功后，应能看到下面三个工具。可以向 AI 提出：
+连接成功后，应能看到下面五个工具。可以向 AI 提出：
 
 > 查询安义县与再生资源利用有关的项目，先列出候选项目，需要登录时提示我操作。
 
@@ -126,6 +126,20 @@ AI 先审查候选，再把选中的 ID 传入详情工具：
 
 常见状态：`authenticated`（已登录）、`needs_login`（需登录）、`unknown`（未能确认）、`waiting_for_user`（等待手动操作）、`invalid_filter`（筛选项不可用或有歧义）、`partial`（部分完成）。联系人会单独标注 `visible`、`masked_or_unavailable`、`confirmation_required` 或 `not_listed`。
 
+### 提示重新登录时怎么判断
+
+| 工具状态 | 触发条件 | 处理方式 |
+| --- | --- | --- |
+| `needs_login` | 登录框可见或服务端返回 401 | 在专用 Chrome 中手动登录，再调用 `check_login` |
+| `access_denied` | 服务端返回 403 | 查看该账号能否访问此项内容 |
+| `verification_required` | 网站业务码 608 | 暂停查询，由用户在网站处理验证 |
+| `rate_limited` | 服务端返回 429 | 按 `retry_after_seconds` 等待，再从中断位置继续 |
+| `unknown` | 页面未能确认登录状态 | 查看专用 Chrome 中的网站提示 |
+
+调用方可从返回值或部分结果的 `error` 读取触发操作、HTTP 状态和已识别的业务码。翻页失败会报告页码。详情批次遇到访问限制会保留已完成的项目，返回出错项目及尚未处理的 `remaining_ids`。访问限制的诊断字段不含认证头、响应正文或电话号码。
+
+自动查询可复用最近 120 秒内确认的登录状态。显式调用 `check_login` 会重新检查。同一服务将列表请求、详情打开及电话查看等主动操作串行调度，启动间隔至少 2 秒。收到 429 后，当前服务按网站的 `Retry-After` 冷却。缺少有效值时默认 60 秒。冷却期内查询直接返回剩余时间。
+
 ## 本地登录状态与数据
 
 数据目录下 `private_profile/` 保存专用 Chrome 配置，包含 Cookie 和其他登录数据。普通 Chrome 与此配置相互独立，日常浏览器中登录不会自动同步到服务。
@@ -156,6 +170,7 @@ python scripts/search.py search --keyword "本次查询词"
 
 ```shell
 python tests/test_query.py
+python tests/test_access.py
 python tests/test_protocol.py
 ```
 
